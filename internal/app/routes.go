@@ -30,6 +30,10 @@ func (a *App) registerRoutes() {
 		MaxAge:           12 * time.Hour,
 	}))
 
+	a.Router.GET("/api/health", func(c *gin.Context) {
+		c.JSON(http.StatusOK, gin.H{"status": "ok"})
+	})
+
 	a.Router.GET("/api/auth/me", a.authHandler.Me)
 	a.Router.POST("/api/auth/register", a.authHandler.Register)
 	a.Router.POST("/api/auth/login", a.authHandler.Login)
