@@ -2,6 +2,7 @@ package config
 
 import (
 	"bufio"
+	"crypto/rand"
 	"log"
 	"os"
 	"strconv"
@@ -18,6 +19,7 @@ type Config struct {
 	CookieDomain   string
 	CookieSecure   bool
 	FrontendOrigin string
+	TrustedProxies []string
 	GitHubClientID string
 	GitHubSecret   string
 	GitHubRedirect string
@@ -34,7 +36,7 @@ func Load() *Config {
 	cfg := &Config{
 		Addr:           getenv("ADDR", ":8080"),
 		DBPath:         getenv("SQLITE_PATH", "data/nav.db"),
-		JWTSecret:      []byte(getenv("JWT_SECRET", "dev-secret-change")),
+		JWTSecret:      []byte(os.Getenv("JWT_SECRET")),
 		JWTIssuer:      getenv("JWT_ISSUER", "mynav"),
 		JWTTTL:         durationEnv("JWT_TTL", 72*time.Hour),
 		CookieDomain:   os.Getenv("COOKIE_DOMAIN"),
@@ -51,8 +53,20 @@ func Load() *Config {
 		AllowRegister:  boolEnv("ALLOW_REGISTER", true),
 	}
 
-	if len(cfg.JWTSecret) < 16 {
-		log.Println("warning: JWT_SECRET is weak or not set; use a stronger secret in production")
+	for _, proxy := range strings.Split(os.Getenv("TRUSTED_PROXIES"), ",") {
+		if proxy = strings.TrimSpace(proxy); proxy != "" {
+			cfg.TrustedProxies = append(cfg.TrustedProxies, proxy)
+		}
+	}
+	switch strings.TrimSpace(string(cfg.JWTSecret)) {
+	case "", "dev-secret-change", "change-me":
+		cfg.JWTSecret = make([]byte, 32)
+		rand.Read(cfg.JWTSecret)
+		log.Println("JWT_SECRET missing or set to a public default; using a temporary key, sessions expire on restart")
+	default:
+		if len(cfg.JWTSecret) < 32 {
+			log.Println("warning: use a random JWT_SECRET of at least 32 bytes in production")
+		}
 	}
 	return cfg
 }

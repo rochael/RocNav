@@ -36,7 +36,32 @@ func (r *UserRepository) FindByID(id uint) (*models.User, error) {
 }
 
 func (r *UserRepository) Update(user *models.User) error {
-	return r.db.Save(user).Error
+	// Profile edits must never overwrite a concurrent login or credential change.
+	return r.db.Model(user).Select("Email", "Nickname", "IsAdmin", "Enabled").Updates(user).Error
+}
+
+func (r *UserRepository) activeUser(user *models.User) *gorm.DB {
+	return r.db.Model(&models.User{}).
+		Where("id = ? AND enabled = ? AND auth_version = ?", user.ID, true, user.AuthVersion)
+}
+
+func (r *UserRepository) ConsumeTOTP(user *models.User, step int64) (bool, error) {
+	result := r.activeUser(user).Where("last_totp_step < ?", step).UpdateColumn("last_totp_step", step)
+	return result.RowsAffected == 1, result.Error
+}
+
+func (r *UserRepository) ReplaceTOTP(user *models.User, secret string, step int64) (bool, error) {
+	result := r.activeUser(user).Updates(map[string]any{
+		"totp_secret": secret, "last_totp_step": step, "auth_version": user.AuthVersion + 1,
+	})
+	return result.RowsAffected == 1, result.Error
+}
+
+func (r *UserRepository) ReplacePassword(user *models.User, hash string) (bool, error) {
+	result := r.activeUser(user).Updates(map[string]any{
+		"password_hash": hash, "auth_version": user.AuthVersion + 1,
+	})
+	return result.RowsAffected == 1, result.Error
 }
 
 func (r *UserRepository) List(q string, enabled *bool) ([]models.User, error) {

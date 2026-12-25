@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/rochael/RocNav/internal/auth"
@@ -18,6 +19,7 @@ type AuthService struct {
 	jwtSecret    []byte
 	jwtIssuer    string
 	jwtTTL       int64
+	totpResets   sync.Map // user ID -> *totpReset
 }
 
 func NewAuthService(userRepo *repository.UserRepository, shortcutRepo *repository.ShortcutRepository, linkRepo *repository.LinkRepository, jwtSecret []byte, jwtIssuer string, jwtTTL int64) *AuthService {
@@ -84,7 +86,10 @@ func (s *AuthService) Register(req *RegisterRequest) (*AuthResult, error) {
 		s.shortcutRepo.Upsert(user.ID, strings.Join(strIDs, ","))
 	}
 
-	token, _ := auth.GenerateJWT(s.jwtSecret, s.jwtIssuer, time.Duration(s.jwtTTL)*time.Second, user.ID, user.Email)
+	token, err := s.IssueToken(user)
+	if err != nil {
+		return nil, errors.New("cannot create session")
+	}
 
 	return &AuthResult{
 		User:       user,
@@ -95,60 +100,129 @@ func (s *AuthService) Register(req *RegisterRequest) (*AuthResult, error) {
 }
 
 type LoginRequest struct {
-	Email    string
-	Password string
-	OTP      string
+	Email    string `json:"email"`
+	Password string `json:"password"`
+	OTP      string `json:"otp"`
+}
+
+var (
+	ErrInvalidCredentials = errors.New("invalid credentials")
+	ErrInvalidOTP         = errors.New("invalid otp")
+	ErrPasswordLength     = errors.New("invalid password length")
+	ErrTOTPResetExpired   = errors.New("totp reset expired")
+)
+
+func (s *AuthService) IssueToken(user *models.User) (string, error) {
+	return auth.GenerateJWT(s.jwtSecret, s.jwtIssuer, time.Duration(s.jwtTTL)*time.Second, user.ID, user.Email, user.AuthVersion)
 }
 
 func (s *AuthService) Login(req *LoginRequest) (*models.User, string, error) {
+	now := time.Now()
 	email := strings.TrimSpace(strings.ToLower(req.Email))
 	user, err := s.userRepo.FindByEmail(email)
-	if err != nil {
-		return nil, "", errors.New("invalid credentials")
+	if err != nil || !user.Enabled {
+		return nil, "", ErrInvalidCredentials
 	}
-
-	if err := auth.VerifyPassword(user.PasswordHash, req.Password); err != nil {
-		return nil, "", errors.New("invalid credentials")
+	if err := s.verifyCredentials(user, req.Password, req.OTP, now); err != nil {
+		return nil, "", err
 	}
-
-	if !user.Enabled {
-		return nil, "", errors.New("user disabled")
-	}
-
-	if user.TOTPSecret != "" {
-		if req.OTP == "" {
-			return nil, "", errors.New("otp required")
-		}
-		if !auth.ValidateTOTP(user.TOTPSecret, req.OTP) {
-			return nil, "", errors.New("invalid otp")
-		}
-	}
-
-	token, _ := auth.GenerateJWT(s.jwtSecret, s.jwtIssuer, time.Duration(s.jwtTTL)*time.Second, user.ID, user.Email)
-	return user, token, nil
+	token, err := s.IssueToken(user)
+	return user, token, err
 }
 
-func (s *AuthService) ChangePassword(userID uint, oldPwd, newPwd string) error {
-	user, err := s.userRepo.FindByID(userID)
+// Login, password changes and authenticator changes share one replay counter.
+func (s *AuthService) verifyCredentials(user *models.User, password, code string, now time.Time) error {
+	if password == "" || auth.VerifyPassword(user.PasswordHash, password) != nil {
+		return ErrInvalidCredentials
+	}
+	if user.TOTPSecret == "" {
+		return nil
+	}
+	step, valid := auth.ValidateTOTP(user.TOTPSecret, code, now)
+	if !valid {
+		return ErrInvalidCredentials
+	}
+	used, err := s.userRepo.ConsumeTOTP(user, step)
 	if err != nil {
 		return err
 	}
-	if err := auth.VerifyPassword(user.PasswordHash, oldPwd); err != nil {
-		return errors.New("invalid old password")
+	if !used {
+		return ErrInvalidCredentials
+	}
+	return nil
+}
+
+func (s *AuthService) ChangePassword(user *models.User, oldPwd, newPwd, code string) (string, error) {
+	if len(newPwd) < 6 || len(newPwd) > 72 {
+		return "", ErrPasswordLength
+	}
+	if err := s.verifyCredentials(user, oldPwd, code, time.Now()); err != nil {
+		return "", err
 	}
 	hash, err := auth.HashPassword(newPwd)
 	if err != nil {
-		return err
+		return "", err
 	}
-	user.PasswordHash = hash
-	return s.userRepo.Update(user)
+	updated, err := s.userRepo.ReplacePassword(user, hash)
+	if err != nil {
+		return "", err
+	}
+	if !updated {
+		return "", ErrInvalidCredentials
+	}
+	user.AuthVersion++
+	return s.IssueToken(user)
 }
 
-func (s *AuthService) GetTOTPInfo(user *models.User) (string, string, error) {
-	if user.TOTPSecret == "" {
-		return "", "", nil
+type totpReset struct {
+	secret      string
+	authVersion uint
+	expires     time.Time
+}
+
+func (s *AuthService) StartTOTPReset(user *models.User, password, code string) (string, string, error) {
+	if err := s.verifyCredentials(user, password, code, time.Now()); err != nil {
+		return "", "", err
 	}
-	return user.TOTPSecret, auth.URL(user.TOTPSecret, user.Email, s.jwtIssuer), nil
+	secret, keyURL, err := auth.GenerateTOTPSecret(user.Email, s.jwtIssuer)
+	if err != nil {
+		return "", "", err
+	}
+	const ttl = 10 * time.Minute
+	id := user.ID
+	reset := &totpReset{secret: secret, authVersion: user.AuthVersion, expires: time.Now().Add(ttl)}
+	s.totpResets.Store(id, reset)
+	time.AfterFunc(ttl, func() { s.totpResets.CompareAndDelete(id, reset) })
+	return secret, keyURL, nil
+}
+
+func (s *AuthService) ConfirmTOTPReset(user *models.User, secret, code string) (string, error) {
+	value, ok := s.totpResets.Load(user.ID)
+	if !ok {
+		return "", ErrTOTPResetExpired
+	}
+	now := time.Now()
+	reset := value.(*totpReset)
+	if reset.secret != secret || reset.authVersion != user.AuthVersion || !now.Before(reset.expires) {
+		return "", ErrTOTPResetExpired
+	}
+	step, valid := auth.ValidateTOTP(reset.secret, code, now)
+	if !valid {
+		return "", ErrInvalidOTP
+	}
+	// Consume only the challenge we verified, even if another tab started a reset.
+	if !s.totpResets.CompareAndDelete(user.ID, reset) {
+		return "", ErrTOTPResetExpired
+	}
+	updated, err := s.userRepo.ReplaceTOTP(user, reset.secret, step)
+	if err != nil {
+		return "", err
+	}
+	if !updated {
+		return "", ErrTOTPResetExpired
+	}
+	user.AuthVersion++
+	return s.IssueToken(user)
 }
 
 func (s *AuthService) FindUserByEmail(email string) (*models.User, error) {
@@ -171,5 +245,9 @@ func (s *AuthService) GetCurrentUser(tokenStr string) (*models.User, error) {
 	if err != nil {
 		return nil, err
 	}
-	return s.userRepo.FindByID(claims.UserID)
+	user, err := s.userRepo.FindByID(claims.UserID)
+	if err != nil || !user.Enabled || user.AuthVersion != claims.AuthVersion || claims.Issuer != s.jwtIssuer {
+		return nil, ErrInvalidCredentials
+	}
+	return user, nil
 }

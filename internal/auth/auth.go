@@ -9,8 +9,9 @@ import (
 )
 
 type Claims struct {
-	UserID uint   `json:"user_id"`
-	Email  string `json:"email"`
+	UserID      uint   `json:"user_id"`
+	Email       string `json:"email"`
+	AuthVersion uint   `json:"auth_version"`
 	jwt.RegisteredClaims
 }
 
@@ -23,11 +24,12 @@ func VerifyPassword(hash, pwd string) error {
 	return bcrypt.CompareHashAndPassword([]byte(hash), []byte(pwd))
 }
 
-func GenerateJWT(secret []byte, issuer string, ttl time.Duration, userID uint, email string) (string, error) {
+func GenerateJWT(secret []byte, issuer string, ttl time.Duration, userID uint, email string, authVersion uint) (string, error) {
 	now := time.Now()
 	claims := &Claims{
-		UserID: userID,
-		Email:  email,
+		UserID:      userID,
+		AuthVersion: authVersion,
+		Email:       email,
 		RegisteredClaims: jwt.RegisteredClaims{
 			Issuer:    issuer,
 			Subject:   "auth",
@@ -49,7 +51,7 @@ func ParseJWT(secret []byte, tokenStr string) (*Claims, error) {
 	if err != nil {
 		return nil, err
 	}
-	if c, ok := token.Claims.(*Claims); ok && token.Valid {
+	if c, ok := token.Claims.(*Claims); ok && token.Valid && c.AuthVersion != 0 && c.Subject == "auth" && c.ExpiresAt != nil {
 		return c, nil
 	}
 	return nil, errors.New("invalid token")

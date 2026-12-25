@@ -12,16 +12,16 @@ type AdminTab = 'profile' | 'categories' | 'links' | 'bookmarks' | 'shortcuts' |
 
 const API_BASE = import.meta.env.VITE_API_BASE || ''
 
-function Modal({ isOpen, onClose, title, children }: { isOpen: boolean; onClose: () => void; title: string; children: React.ReactNode }) {
+function Modal({ isOpen, onClose, title, children }: { isOpen: boolean; onClose?: () => void; title: string; children: React.ReactNode }) {
   if (!isOpen) return null
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 backdrop-blur-sm p-4">
-      <div className="w-full max-w-md rounded-2xl bg-white p-6 shadow-2xl">
+      <div className="max-h-[90dvh] w-full max-w-md overflow-y-auto rounded-2xl bg-white p-6 shadow-2xl">
         <div className="mb-4 flex items-center justify-between">
           <h3 className="text-xl font-bold text-gray-800">{title}</h3>
-          <button onClick={onClose} className="rounded-full p-1 text-gray-400 hover:bg-gray-100 hover:text-gray-600">
+          {onClose && <button aria-label="关闭" onClick={onClose} className="rounded-full p-1 text-gray-400 hover:bg-gray-100 hover:text-gray-600">
             <svg className="h-6 w-6" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M6 18L18 6M6 6l12 12" /></svg>
-          </button>
+          </button>}
         </div>
         {children}
       </div>
@@ -44,6 +44,10 @@ async function api<T>(path: string, options: RequestInit = {}): Promise<T> {
     credentials: 'include',
   })
   const text = await res.text()
+  if (res.status === 429) {
+    const seconds = Number(res.headers.get('Retry-After'))
+    throw new Error(seconds > 0 ? `尝试次数过多，请在 ${Math.ceil(seconds / 60)} 分钟后重试` : '尝试次数过多，请稍后重试')
+  }
   if (!res.ok) {
     throw new Error(text || res.statusText)
   }
@@ -68,7 +72,17 @@ function getErrorMessage(error: unknown, fallback: string) {
 
     switch (serverMessage) {
       case 'invalid credentials':
-        return '邮箱、密码或 OTP 不正确'
+        return '账号、密码或验证码不正确。验证码只能使用一次，请等待下一组数字再试。'
+      case 'invalid otp':
+        return '验证码不正确，请检查新认证器和设备时间'
+      case 'totp reset expired':
+        return '本次绑定已失效，请取消后重新验证身份'
+      case 'invalid password length':
+        return '新密码长度须为 6 至 72 字节'
+      case 'unauthorized':
+        return '登录已失效，请重新登录'
+      case 'credential update failed':
+        return '更新失败，请刷新页面后重试'
       case 'email and password required':
         return '请输入邮箱和密码'
       case 'otp required':
@@ -225,6 +239,169 @@ function HomePage({ user, categories, links, loading, handleLinkClick }: { user:
   )
 }
 
+type TotpSetup = { secret: string; qr_code: string }
+type TotpStatus = { enabled: boolean; password_enabled: boolean }
+
+function TotpEnrollment({ setup }: { setup: TotpSetup }) {
+  return (
+    <div className="space-y-3 text-sm text-gray-600">
+      <p>用认证器扫描二维码，或手动输入下方密钥。关闭后将无法再次查看。</p>
+      {setup.qr_code && <img src={setup.qr_code} alt="TOTP 绑定二维码" className="mx-auto h-52 w-52 rounded-lg border border-gray-200 bg-white p-4" />}
+      <code className="block select-all break-all rounded-lg bg-gray-50 p-3 text-center text-gray-800">{setup.secret}</code>
+    </div>
+  )
+}
+
+const securityInput = 'w-full rounded-lg border border-gray-300 px-3 py-2 text-sm outline-none focus:border-accent focus:ring-1 focus:ring-accent'
+const securityButton = 'rounded-lg bg-accent px-4 py-2 text-sm font-medium text-white shadow-sm hover:bg-opacity-90 disabled:opacity-50'
+
+function OtpInput({ label }: { label: string }) {
+  return <input className={securityInput} name="otp" aria-label={label} placeholder={label} inputMode="numeric" pattern="[0-9]{6}" maxLength={6} autoComplete="one-time-code" required />
+}
+
+function ProfileSecurity({ children }: { children: React.ReactNode }) {
+  const [status, setStatus] = useState<TotpStatus | null>(null)
+  const [editing, setEditing] = useState(false)
+  const [pending, setPending] = useState<TotpSetup | null>(null)
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState('')
+  const [notice, setNotice] = useState<'password' | 'totp' | null>(null)
+
+  useEffect(() => {
+    let active = true
+    api<TotpStatus>('/api/auth/totp')
+      .then((result) => { if (active) setStatus(result) })
+      .catch((err) => { if (active) setError(getErrorMessage(err, '无法读取 TOTP 状态，请刷新重试')) })
+    return () => { active = false }
+  }, [])
+
+  useEffect(() => {
+    if (!pending) return
+    const timer = setTimeout(() => {
+      setPending(null)
+      setError('绑定已超时，请重新验证身份。')
+    }, 10 * 60 * 1000)
+    return () => clearTimeout(timer)
+  }, [pending])
+
+  function editTotp(open: boolean) {
+    setEditing(open)
+    setPending(null)
+    setError('')
+    setNotice(null)
+  }
+
+  async function changePassword(e: React.FormEvent<HTMLFormElement>) {
+    e.preventDefault()
+    const form = e.currentTarget
+    const data = new FormData(form)
+    setError('')
+    setNotice(null)
+    if (data.get('new_password') !== data.get('confirm')) {
+      setError('两次输入的密码不一致')
+      return
+    }
+    setBusy(true)
+    try {
+      await api('/api/auth/password', {
+        method: 'POST',
+        body: JSON.stringify({ old_password: data.get('old_password'), new_password: data.get('new_password'), otp: data.get('otp') }),
+      })
+      form.reset()
+      setNotice('password')
+    } catch (err) {
+      setError(getErrorMessage(err, '修改密码失败'))
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  async function updateTotp(e: React.FormEvent<HTMLFormElement>) {
+    e.preventDefault()
+    const data = new FormData(e.currentTarget)
+    const otp = data.get('otp')
+    setError('')
+    setBusy(true)
+    try {
+      if (!pending) {
+        const setup = await api<TotpSetup>('/api/auth/totp/reset', {
+          method: 'POST',
+          body: JSON.stringify({ password: data.get('password'), otp }),
+        })
+        setPending(setup)
+      } else {
+        await api('/api/auth/totp/confirm', { method: 'POST', body: JSON.stringify({ secret: pending.secret, otp }) })
+        setStatus({ enabled: true, password_enabled: true })
+        editTotp(false)
+        setNotice('totp')
+      }
+    } catch (err) {
+      setError(getErrorMessage(err, '更新 TOTP 失败'))
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const action = status?.enabled ? '重置 TOTP' : '启用 TOTP'
+  return (
+    <>
+      <div className="grid gap-4 md:grid-cols-2">
+        <form onSubmit={changePassword} className="space-y-3 rounded-xl border border-gray-100 p-4">
+          <div className="text-sm font-semibold text-gray-800">修改密码</div>
+          {!status && !error && <p className="text-sm text-gray-500">加载中…</p>}
+          {status && !status.password_enabled && <p className="text-sm text-gray-500">当前账号使用第三方登录，未设置本地密码。</p>}
+          {status?.password_enabled && (
+            <>
+              <input className={securityInput} name="old_password" placeholder="旧密码" type="password" autoComplete="current-password" required />
+              <input className={securityInput} name="new_password" placeholder="新密码" type="password" autoComplete="new-password" minLength={6} required />
+              <input className={securityInput} name="confirm" placeholder="确认新密码" type="password" autoComplete="new-password" required />
+              {status.enabled && <OtpInput label="当前认证器的 6 位验证码" />}
+              <button className={`w-full ${securityButton}`} disabled={busy || editing}>保存密码</button>
+            </>
+          )}
+          {notice === 'password' && <p role="status" className="text-sm text-green-700">密码已更新，其他设备需要重新登录。</p>}
+          {!editing && error && <p role="alert" className="text-sm text-red-600">{error}</p>}
+        </form>
+        {children}
+      </div>
+
+      {status?.password_enabled && (
+        <section className="mt-6 space-y-3 rounded-xl border border-gray-100 p-4">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <h4 className="text-sm font-semibold text-gray-800">TOTP 动态验证
+              <span className={`ml-2 text-xs font-normal ${status.enabled ? 'text-green-700' : 'text-gray-500'}`}>{status.enabled ? '已启用' : '未启用'}</span>
+            </h4>
+            {!editing && <button className={securityButton} disabled={busy} onClick={() => editTotp(true)}>{action}</button>}
+          </div>
+          {notice === 'totp' && <p role="status" className="text-sm text-green-700">TOTP 已更新。其他设备需要重新登录，请使用新认证器的下一组验证码。</p>}
+          {editing && (
+            <form key={pending ? 'confirm' : 'start'} onSubmit={updateTotp} className="max-w-md space-y-3">
+              {pending ? (
+                <>
+                  <TotpEnrollment setup={pending} />
+                  <p className="text-sm text-gray-500">请在 10 分钟内输入新验证码。确认成功后新密钥才会生效。</p>
+                  <OtpInput label="新认证器的 6 位验证码" />
+                </>
+              ) : (
+                <>
+                  <p className="text-sm text-gray-500">{status.enabled ? '请验证当前密码和动态验证码。若刚登录或改过密码，请等下一组验证码。确认新密钥前，请保留原认证器。' : '验证当前密码后，使用认证器绑定 TOTP。'}</p>
+                  <input className={securityInput} name="password" placeholder="当前密码" type="password" autoComplete="current-password" required />
+                  {status.enabled && <OtpInput label="原认证器的 6 位验证码" />}
+                </>
+              )}
+              {error && <p role="alert" className="text-sm text-red-600">{error}</p>}
+              <div className="flex gap-3">
+                <button className={securityButton} disabled={busy}>{busy ? '验证中…' : pending ? '确认绑定' : '验证并生成二维码'}</button>
+                <button type="button" disabled={busy} onClick={() => editTotp(false)} className="rounded-lg bg-gray-100 px-4 py-2 text-sm text-gray-700 hover:bg-gray-200">取消</button>
+              </div>
+            </form>
+          )}
+        </section>
+      )}
+    </>
+  )
+}
+
 function AdminPage({
   user,
   setUser,
@@ -270,11 +447,9 @@ function AdminPage({
   const [userSearch, setUserSearch] = useState('')
   const [enabledFilter, setEnabledFilter] = useState<'all' | 'enabled' | 'disabled'>('all')
   const [editingUser, setEditingUser] = useState<AdminUser | null>(null)
-  const [totpInfo, setTotpInfo] = useState<{ secret?: string; url?: string } | null>(null)
+  const [registration, setRegistration] = useState<(TotpSetup & { userId: number }) | null>(null)
   const [categoryForm, setCategoryForm] = useState({ name: '', description: '', sort_order: 0 })
   const [linkForm, setLinkForm] = useState({ category_id: '', title: '', url: '', is_public: true, sort_order: 0, icon_url: '', remark: '' })
-  const [pwdForm, setPwdForm] = useState({ old_password: '', new_password: '', confirm: '' })
-  const [profileLoading, setProfileLoading] = useState(false)
   const [defaultCategories, setDefaultCategories] = useState<Category[]>([])
   const [defaultLinks, setDefaultLinks] = useState<LinkItem[]>([])
   const [editingDefaultCategory, setEditingDefaultCategory] = useState<Category | null>(null)
@@ -289,6 +464,8 @@ function AdminPage({
   const [shortcutCatalogLinks, setShortcutCatalogLinks] = useState<LinkItem[]>([])
   const [selectedShortcutLinkIds, setSelectedShortcutLinkIds] = useState<number[]>([])
   const [shortcutsLoading, setShortcutsLoading] = useState(false)
+
+  if (registration && registration.userId !== user?.id) setRegistration(null)
 
   const showMessage = useCallback((msg: string) => {
     setMessage(msg)
@@ -362,22 +539,23 @@ function AdminPage({
   const handleAuthSubmit = async () => {
     try {
       if (authMode === 'register' && allowRegister) {
-        const res = await api<{ user: User; totp_secret: string; totp_url: string }>('/api/auth/register', {
+        const res = await api<{ user: User; totp_secret: string; qr_code: string }>('/api/auth/register', {
           method: 'POST',
           body: JSON.stringify({ email: authForm.email, password: authForm.password, nickname: authForm.nickname }),
         })
         setUser(res.user)
-        setTotpInfo({ secret: res.totp_secret, url: res.totp_url })
-        showMessage('注册成功，请在认证器中添加 TOTP')
+        setRegistration({ userId: res.user.id, secret: res.totp_secret, qr_code: res.qr_code })
+        setTab('profile')
+        setAuthMode('login')
       } else {
         const res = await api<{ user: User }>('/api/auth/login', {
           method: 'POST',
           body: JSON.stringify({ email: authForm.email, password: authForm.password, otp: authForm.otp }),
         })
         setUser(res.user)
-        setTotpInfo(null)
         showMessage('登录成功')
       }
+      setAuthForm({ email: '', password: '', nickname: '', otp: '' })
       await loadAll()
     } catch (error) {
       showMessage(getErrorMessage(error, '认证失败'))
@@ -387,22 +565,7 @@ function AdminPage({
   const handleLogout = async () => {
     await api('/api/auth/logout', { method: 'POST' })
     setUser(null)
-    setTotpInfo(null)
     showMessage('已退出')
-  }
-
-  const handleChangePassword = async () => {
-    if (pwdForm.new_password !== pwdForm.confirm) {
-      showMessage('两次输入的密码不一致')
-      return
-    }
-    try {
-      await api('/api/auth/password', { method: 'POST', body: JSON.stringify({ old_password: pwdForm.old_password, new_password: pwdForm.new_password }) })
-      showMessage('密码已更新')
-      setPwdForm({ old_password: '', new_password: '', confirm: '' })
-    } catch (error) {
-      showMessage(getErrorMessage(error, '修改密码失败'))
-    }
   }
 
   const handleGitHubLogin = async () => {
@@ -422,18 +585,6 @@ function AdminPage({
       showMessage(getErrorMessage(error, 'Google 登录配置缺失'))
     }
   }
-
-  const loadTotp = useCallback(async () => {
-    setProfileLoading(true)
-    try {
-      const res = await api<{ secret: string; url: string }>('/api/auth/totp')
-      setTotpInfo(res)
-    } catch (error) {
-      showMessage(getErrorMessage(error, '获取 TOTP 失败'))
-    } finally {
-      setProfileLoading(false)
-    }
-  }, [showMessage])
 
   useEffect(() => {
     if (!allowRegister && authMode === 'register') {
@@ -524,12 +675,6 @@ function AdminPage({
       }
     }
   }, [loadBookmarks, loadDefaultCategories, loadDefaultLinks, loadShortcuts, reloadUsers, tab, user])
-
-  useEffect(() => {
-    if (tab === 'profile' && user) {
-      void loadTotp()
-    }
-  }, [loadTotp, tab, user])
 
   const handleCreateCategory = async () => {
     try {
@@ -894,15 +1039,6 @@ function AdminPage({
                   GitHub
                 </button>
               </div>
-
-              {totpInfo && (
-                <div className="mt-5 rounded-2xl border border-accent/15 bg-accent/5 p-4 text-xs text-gray-600">
-                  <div className="mb-2 text-[11px] font-semibold tracking-[0.22em] text-accent">TOTP SETUP</div>
-                  <div>请在 Google Authenticator 中添加：</div>
-                  <div className="mt-2 font-mono break-all text-gray-800">{totpInfo.secret}</div>
-                  <div className="mt-1 font-mono break-all text-gray-800">{totpInfo.url}</div>
-                </div>
-              )}
             </div>
           </div>
         )}
@@ -1470,15 +1606,7 @@ function AdminPage({
               <button onClick={handleLogout} className="rounded-lg bg-red-50 px-4 py-2 text-sm text-red-600 hover:bg-red-100 transition-colors">退出当前登录</button>
             </div>
 
-            <div className="grid gap-4 md:grid-cols-2">
-              <div className="space-y-3 rounded-xl border border-gray-100 p-4">
-                <div className="text-sm font-semibold text-gray-800">修改密码</div>
-                <input className="w-full rounded-lg border border-gray-300 px-3 py-2 text-sm outline-none focus:border-accent focus:ring-1 focus:ring-accent" placeholder="旧密码" type="password" value={pwdForm.old_password} onChange={(e) => setPwdForm({ ...pwdForm, old_password: e.target.value })} />
-                <input className="w-full rounded-lg border border-gray-300 px-3 py-2 text-sm outline-none focus:border-accent focus:ring-1 focus:ring-accent" placeholder="新密码" type="password" value={pwdForm.new_password} onChange={(e) => setPwdForm({ ...pwdForm, new_password: e.target.value })} />
-                <input className="w-full rounded-lg border border-gray-300 px-3 py-2 text-sm outline-none focus:border-accent focus:ring-1 focus:ring-accent" placeholder="确认新密码" type="password" value={pwdForm.confirm} onChange={(e) => setPwdForm({ ...pwdForm, confirm: e.target.value })} />
-                <button onClick={handleChangePassword} className="w-full rounded-lg bg-accent px-3 py-2 text-sm font-medium text-white shadow-sm hover:bg-opacity-90">保存密码</button>
-              </div>
-
+            <ProfileSecurity key={user.id}>
               <div className="space-y-4 rounded-xl border border-gray-100 p-4">
                 <div className="text-sm font-semibold text-gray-800">第三方账号绑定</div>
                 <div className="space-y-3 rounded-lg border border-gray-100 bg-gray-50/80 p-3">
@@ -1510,46 +1638,20 @@ function AdminPage({
                   )}
                 </div>
               </div>
-            </div>
-
-            <div className="mt-6 space-y-3 rounded-xl border border-gray-100 p-4">
-              <div className="flex items-center justify-between">
-                <div className="text-sm font-semibold text-gray-800">TOTP</div>
-                <button
-                  onClick={async () => {
-                    setProfileLoading(true)
-                    try {
-                      const res = await api<{ secret: string; url: string }>('/api/auth/totp')
-                      setTotpInfo(res)
-                    } catch (error) {
-                      showMessage(getErrorMessage(error, '获取 TOTP 失败'))
-                    } finally {
-                      setProfileLoading(false)
-                    }
-                  }}
-                  className="rounded-lg bg-accent px-3 py-1.5 text-xs font-medium text-white shadow-sm hover:bg-opacity-90"
-                >
-                  刷新
-                </button>
-              </div>
-              {profileLoading && <div className="text-xs text-gray-500">加载中...</div>}
-              {totpInfo && (
-                <div className="flex flex-col gap-3 md:flex-row md:items-center md:gap-6">
-                  {totpInfo.url && (
-                    <img src={`https://api.qrserver.com/v1/create-qr-code/?size=180x180&data=${encodeURIComponent(totpInfo.url)}`} alt="TOTP QR" className="h-32 w-32 rounded border border-gray-200 bg-white p-2" />
-                  )}
-                  <div className="space-y-1 text-xs text-gray-700 break-all">
-                    <div>Secret: {totpInfo.secret}</div>
-                    <div className="break-all">URL: {totpInfo.url}</div>
-                  </div>
-                </div>
-              )}
-            </div>
+            </ProfileSecurity>
           </div>
         </div>
       )}
 
       </div>
+
+      {registration && registration.userId === user?.id && (
+        <Modal isOpen title="注册成功，请绑定认证器">
+          <TotpEnrollment setup={registration} />
+          <p className="my-3 text-sm text-gray-500">下次密码登录需要认证器生成的验证码，请先保存密钥。</p>
+          <button onClick={() => setRegistration(null)} className={`w-full ${securityButton}`}>已添加到认证器</button>
+        </Modal>
+      )}
 
       <Modal isOpen={!!editingCategory} onClose={() => setEditingCategory(null)} title="编辑分类">
         <form onSubmit={handleUpdateCategory} className="flex flex-col gap-4">

@@ -1,9 +1,12 @@
 package auth
 
 import (
-	"fmt"
-	"net/url"
+	"bytes"
+	"encoding/base64"
+	"image/png"
+	"time"
 
+	"github.com/pquerna/otp"
 	"github.com/pquerna/otp/totp"
 )
 
@@ -15,22 +18,34 @@ func GenerateTOTPSecret(email, issuer string) (secret string, url string, err er
 	return key.Secret(), key.URL(), nil
 }
 
-func ValidateTOTP(secret, passcode string) bool {
-	if secret == "" {
-		return false
+// ValidateTOTP returns the exact time step that must be consumed atomically.
+func ValidateTOTP(secret, passcode string, now time.Time) (int64, bool) {
+	const period = 30
+	if secret == "" || len(passcode) != 6 {
+		return 0, false
 	}
-	return totp.Validate(passcode, secret)
-}
-
-func URL(secret, email, issuer string) string {
-	return fmt.Sprintf("otpauth://totp/%s:%s?secret=%s&issuer=%s&algorithm=SHA1&digits=6&period=30", urlQuery(issuer), urlQuery(email), secret, urlQuery(issuer))
-}
-
-func urlQuery(s string) string {
-	r := url.QueryEscape(s)
-	return r
+	ok, err := totp.ValidateCustom(passcode, secret, now, totp.ValidateOpts{
+		Period: period, Skew: 0, Digits: otp.DigitsSix, Algorithm: otp.AlgorithmSHA1,
+	})
+	return now.Unix() / period, err == nil && ok
 }
 
 func QRDataURL(keyURL string) string {
-	return fmt.Sprintf("otpauth://%s", keyURL)
+	if keyURL == "" {
+		return ""
+	}
+	// Keep the enrollment secret local. Manual entry still works if rendering fails.
+	key, err := otp.NewKeyFromURL(keyURL)
+	if err != nil {
+		return ""
+	}
+	img, err := key.Image(320, 320)
+	if err != nil {
+		return ""
+	}
+	var buf bytes.Buffer
+	if err := png.Encode(&buf, img); err != nil {
+		return ""
+	}
+	return "data:image/png;base64," + base64.StdEncoding.EncodeToString(buf.Bytes())
 }

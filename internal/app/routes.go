@@ -12,7 +12,6 @@ import (
 
 	"github.com/gin-contrib/cors"
 	"github.com/gin-gonic/gin"
-	"github.com/rochael/RocNav/internal/auth"
 	"github.com/rochael/RocNav/internal/models"
 	"github.com/rochael/RocNav/web"
 	"golang.org/x/oauth2"
@@ -27,6 +26,7 @@ func (a *App) registerRoutes() {
 		AllowMethods:     []string{"GET", "POST", "PUT", "DELETE", "OPTIONS"},
 		AllowHeaders:     []string{"Authorization", "Content-Type"},
 		AllowCredentials: true,
+		ExposeHeaders:    []string{"Retry-After"},
 		MaxAge:           12 * time.Hour,
 	}))
 
@@ -34,16 +34,21 @@ func (a *App) registerRoutes() {
 		c.JSON(http.StatusOK, gin.H{"status": "ok"})
 	})
 
-	a.Router.GET("/api/auth/me", a.authHandler.Me)
-	a.Router.POST("/api/auth/register", a.authHandler.Register)
-	a.Router.POST("/api/auth/login", a.authHandler.Login)
-	a.Router.POST("/api/auth/logout", a.authHandler.Logout)
-	a.Router.POST("/api/auth/password", a.authRequired(), a.authHandler.ChangePassword)
-	a.Router.GET("/api/auth/totp", a.authRequired(), a.authHandler.GetTOTP)
-	a.Router.GET("/api/auth/github/start", a.handleGitHubStart)
-	a.Router.GET("/api/auth/github/callback", a.handleGitHubCallback)
-	a.Router.GET("/api/auth/google/start", a.handleGoogleStart)
-	a.Router.GET("/api/auth/google/callback", a.handleGoogleCallback)
+	sessions := a.Router.Group("/api/auth", func(c *gin.Context) {
+		c.Header("Cache-Control", "no-store")
+	})
+	sessions.GET("/me", a.optionalAuth(), a.authHandler.Me)
+	sessions.POST("/register", a.authHandler.Register)
+	sessions.POST("/login", a.protectLogin(), a.authHandler.Login)
+	sessions.POST("/logout", a.authHandler.Logout)
+	sessions.POST("/password", a.authRequired(), a.limitCredentialChange, a.authHandler.ChangePassword)
+	sessions.POST("/totp/reset", a.authRequired(), a.limitCredentialChange, a.authHandler.StartTOTPReset)
+	sessions.POST("/totp/confirm", a.authRequired(), a.limitCredentialChange, a.authHandler.ConfirmTOTPReset)
+	sessions.GET("/totp", a.authRequired(), a.authHandler.GetTOTP)
+	sessions.GET("/github/start", a.handleGitHubStart)
+	sessions.GET("/github/callback", a.handleGitHubCallback)
+	sessions.GET("/google/start", a.handleGoogleStart)
+	sessions.GET("/google/callback", a.handleGoogleCallback)
 
 	a.Router.GET("/api/admin/users", a.adminRequired(), a.adminHandler.ListUsers)
 	a.Router.PUT("/api/admin/users/:id", a.adminRequired(), a.adminHandler.UpdateUser)
@@ -117,7 +122,7 @@ func (a *App) optionalAuth() gin.HandlerFunc {
 			c.Set("user", user)
 		}
 		if err != nil && err.Error() != "no token" {
-			a.clearToken(c)
+			a.authHandler.ClearTokenCookie(c)
 		}
 		c.Next()
 	}
@@ -165,191 +170,17 @@ func (a *App) currentUser(c *gin.Context) (*models.User, error) {
 	if token == "" {
 		return nil, errors.New("no token")
 	}
-	claims, err := auth.ParseJWT(a.Config.JWTSecret, token)
-	if err != nil {
-		return nil, err
-	}
-	var user models.User
-	if err := a.DB.First(&user, claims.UserID).Error; err != nil {
-		return nil, err
-	}
-	if !user.Enabled {
-		a.clearToken(c)
-		return nil, errors.New("user disabled")
-	}
-	return &user, nil
+	return a.authSvc.GetCurrentUser(token)
 }
 
-func (a *App) setToken(c *gin.Context, token string) {
-	httpOnly := true
-	sameSite := http.SameSiteLaxMode
-	c.SetCookie(tokenCookie, token, int(a.Config.JWTTTL.Seconds()), "/", a.Config.CookieDomain, a.Config.CookieSecure, httpOnly)
-	c.Writer.Header().Add("Set-Cookie", (&http.Cookie{Name: tokenCookie, Value: token, Path: "/", Domain: a.Config.CookieDomain, MaxAge: int(a.Config.JWTTTL.Seconds()), HttpOnly: httpOnly, SameSite: sameSite, Secure: a.Config.CookieSecure}).String())
-}
-
-func (a *App) clearToken(c *gin.Context) {
-	httpOnly := true
-	sameSite := http.SameSiteLaxMode
-	c.SetCookie(tokenCookie, "", -1, "/", a.Config.CookieDomain, a.Config.CookieSecure, httpOnly)
-	c.Writer.Header().Add("Set-Cookie", (&http.Cookie{Name: tokenCookie, Value: "", Path: "/", Domain: a.Config.CookieDomain, MaxAge: -1, HttpOnly: httpOnly, SameSite: sameSite, Secure: a.Config.CookieSecure}).String())
-}
-
-func (a *App) handleMe(c *gin.Context) {
-	githubEnabled := a.OAuthGit != nil && strings.TrimSpace(a.OAuthGit.ClientID) != ""
-	googleEnabled := a.OAuthGoogle != nil && strings.TrimSpace(a.OAuthGoogle.ClientID) != ""
-	user, err := a.currentUser(c)
-	if err != nil {
-		c.JSON(http.StatusOK, gin.H{
-			"user":                 nil,
-			"allow_register":       a.Config.AllowRegister,
-			"github_oauth_enabled": githubEnabled,
-			"google_oauth_enabled": googleEnabled,
-		})
-		return
-	}
-	c.JSON(http.StatusOK, gin.H{
-		"user":                 userResponse(user),
-		"allow_register":       a.Config.AllowRegister,
-		"github_oauth_enabled": githubEnabled,
-		"google_oauth_enabled": googleEnabled,
-	})
-}
-
-func (a *App) handleRegister(c *gin.Context) {
-	if !a.Config.AllowRegister {
-		c.JSON(http.StatusForbidden, gin.H{"error": "registration disabled"})
-		return
-	}
-	var req struct {
-		Email    string `json:"email"`
-		Password string `json:"password"`
-		Nickname string `json:"nickname"`
-	}
-	if err := c.BindJSON(&req); err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid payload"})
-		return
-	}
-	req.Email = strings.TrimSpace(strings.ToLower(req.Email))
-	if req.Email == "" || req.Password == "" {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "email and password required"})
-		return
-	}
-	if len(req.Password) < 6 {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "password too short"})
-		return
-	}
-	secret, urlStr, err := auth.GenerateTOTPSecret(req.Email, a.Config.JWTIssuer)
-	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "cannot create totp"})
-		return
-	}
-	hash, err := auth.HashPassword(req.Password)
-	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "cannot hash password"})
-		return
-	}
-	u := models.User{Email: req.Email, PasswordHash: hash, Nickname: req.Nickname, TOTPSecret: secret, Enabled: true}
-	if err := a.DB.Create(&u).Error; err != nil {
-		c.JSON(http.StatusConflict, gin.H{"error": "user exists"})
-		return
-	}
-	var defaultLinkIDs []uint
-	a.DB.Model(&models.Link{}).Where("is_public = 1 AND owner_id = 0").Pluck("id", &defaultLinkIDs)
-	if len(defaultLinkIDs) > 0 {
-		ids := make([]string, len(defaultLinkIDs))
-		for i, id := range defaultLinkIDs {
-			ids[i] = fmt.Sprintf("%d", id)
-		}
-		a.DB.Create(&models.Shortcut{OwnerID: u.ID, Links: strings.Join(ids, ",")})
-	}
-	token, _ := auth.GenerateJWT(a.Config.JWTSecret, a.Config.JWTIssuer, a.Config.JWTTTL, u.ID, u.Email)
-	a.setToken(c, token)
-	c.JSON(http.StatusOK, gin.H{"user": userResponse(&u), "token": token, "totp_secret": secret, "totp_url": urlStr})
-}
-
-func (a *App) handleLogin(c *gin.Context) {
-	if !a.rateStore.Allow("login:" + c.ClientIP()) {
-		c.JSON(http.StatusTooManyRequests, gin.H{"error": "too many attempts"})
-		return
-	}
-	var req struct {
-		Email    string `json:"email"`
-		Password string `json:"password"`
-		OTP      string `json:"otp"`
-	}
-	if err := c.BindJSON(&req); err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid payload"})
-		return
-	}
-	var u models.User
-	if err := a.DB.Where("email = ?", strings.ToLower(req.Email)).First(&u).Error; err != nil {
-		c.JSON(http.StatusUnauthorized, gin.H{"error": "invalid credentials"})
-		return
-	}
-	if !u.Enabled {
-		c.JSON(http.StatusForbidden, gin.H{"error": "user disabled"})
-		return
-	}
-	if u.PasswordHash == "" {
-		c.JSON(http.StatusUnauthorized, gin.H{"error": "use oauth login"})
-		return
-	}
-	if err := auth.VerifyPassword(u.PasswordHash, req.Password); err != nil {
-		c.JSON(http.StatusUnauthorized, gin.H{"error": "invalid credentials"})
-		return
-	}
-	if !auth.ValidateTOTP(u.TOTPSecret, req.OTP) {
-		c.JSON(http.StatusUnauthorized, gin.H{"error": "invalid otp"})
-		return
-	}
-	token, _ := auth.GenerateJWT(a.Config.JWTSecret, a.Config.JWTIssuer, a.Config.JWTTTL, u.ID, u.Email)
-	a.setToken(c, token)
-	c.JSON(http.StatusOK, gin.H{"user": userResponse(&u), "token": token})
-}
-
-func (a *App) handleChangePassword(c *gin.Context) {
+func (a *App) limitCredentialChange(c *gin.Context) {
 	user := c.MustGet("user").(*models.User)
-	var req struct {
-		OldPassword string `json:"old_password"`
-		NewPassword string `json:"new_password"`
-	}
-	if err := c.BindJSON(&req); err != nil || req.OldPassword == "" || req.NewPassword == "" {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid payload"})
+	key := fmt.Sprintf("credentials:%d:%s", user.ID, c.FullPath())
+	if wait := a.rateStore.reserve(key, 5, time.Minute, 0); wait > 0 {
+		rejectRateLimited(c, wait)
 		return
 	}
-	if len(req.NewPassword) < 6 {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "password too short"})
-		return
-	}
-	if user.PasswordHash == "" {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "password login not enabled"})
-		return
-	}
-	if err := auth.VerifyPassword(user.PasswordHash, req.OldPassword); err != nil {
-		c.JSON(http.StatusUnauthorized, gin.H{"error": "invalid password"})
-		return
-	}
-	newHash, err := auth.HashPassword(req.NewPassword)
-	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "cannot hash password"})
-		return
-	}
-	a.DB.Model(user).Update("password_hash", newHash)
-	c.JSON(http.StatusOK, gin.H{"ok": true})
-}
-
-func (a *App) handleLogout(c *gin.Context) {
-	a.clearToken(c)
-	c.JSON(http.StatusOK, gin.H{"ok": true})
-}
-
-func (a *App) handleTOTPInfo(c *gin.Context) {
-	user := c.MustGet("user").(*models.User)
-	urlStr := ""
-	if user.TOTPSecret != "" {
-		urlStr = auth.URL(user.TOTPSecret, user.Email, a.Config.JWTIssuer)
-	}
-	c.JSON(http.StatusOK, gin.H{"secret": user.TOTPSecret, "url": urlStr})
+	c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, 8<<10)
 }
 
 func (a *App) startOAuth(c *gin.Context, cfg *oauth2.Config, provider string) {
@@ -365,6 +196,7 @@ func (a *App) startOAuth(c *gin.Context, cfg *oauth2.Config, provider string) {
 	if c.Query("bind") == "1" {
 		if u, err := a.currentUser(c); err == nil && u != nil {
 			flowState.UserID = u.ID
+			flowState.AuthVersion = u.AuthVersion
 		}
 	}
 	a.oauthState[state] = flowState
@@ -1100,7 +932,7 @@ func (a *App) completeOAuth(c *gin.Context, providerID, field string, updates ma
 		if err := a.DB.First(&u, flowState.UserID).Error; err != nil {
 			return fmt.Errorf("user not found")
 		}
-		if !u.Enabled {
+		if !u.Enabled || flowState.AuthVersion != u.AuthVersion {
 			return errors.New("user disabled")
 		}
 		var count int64
@@ -1108,11 +940,14 @@ func (a *App) completeOAuth(c *gin.Context, providerID, field string, updates ma
 		if count > 0 {
 			return errors.New(boundErr)
 		}
-		if err := a.DB.Model(&u).Updates(updates).Error; err != nil {
+		if result := a.DB.Model(&u).Where("auth_version = ?", flowState.AuthVersion).Updates(updates); result.Error != nil || result.RowsAffected != 1 {
 			return fmt.Errorf("update user failed")
 		}
-		tok, _ := auth.GenerateJWT(a.Config.JWTSecret, a.Config.JWTIssuer, a.Config.JWTTTL, u.ID, u.Email)
-		a.setToken(c, tok)
+		tok, err := a.authSvc.IssueToken(&u)
+		if err != nil {
+			return err
+		}
+		a.authHandler.SetTokenCookie(c, tok)
 		c.Redirect(http.StatusFound, a.oauthRedirectURL(tok, flowState, c.Query("redirect")))
 		return nil
 	}
@@ -1140,8 +975,11 @@ loginOrCreate:
 	if !u.Enabled {
 		return errors.New("user disabled")
 	}
-	tok, _ := auth.GenerateJWT(a.Config.JWTSecret, a.Config.JWTIssuer, a.Config.JWTTTL, u.ID, u.Email)
-	a.setToken(c, tok)
+	tok, err := a.authSvc.IssueToken(&u)
+	if err != nil {
+		return err
+	}
+	a.authHandler.SetTokenCookie(c, tok)
 	c.Redirect(http.StatusFound, a.oauthRedirectURL(tok, currentFlowState, c.Query("redirect")))
 	return nil
 }

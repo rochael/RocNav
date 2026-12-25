@@ -49,9 +49,10 @@ type App struct {
 }
 
 type oauthFlowState struct {
-	UserID   uint
-	Redirect string
-	Mode     string
+	UserID      uint
+	AuthVersion uint
+	Redirect    string
+	Mode        string
 }
 
 func New() *App {
@@ -98,7 +99,7 @@ func NewWithConfig(cfg *config.Config) *App {
 	bookmarkSvc := service.NewBookmarkService(bookmarkRepo)
 
 	// 初始化 Handler 层
-	authHandler := handler.NewAuthHandler(authSvc, cfg.AllowRegister)
+	authHandler := handler.NewAuthHandler(authSvc, cfg)
 	categoryHandler := handler.NewCategoryHandler(categorySvc)
 	linkHandler := handler.NewLinkHandler(linkSvc)
 	adminHandler := handler.NewAdminHandler(adminSvc)
@@ -106,6 +107,10 @@ func NewWithConfig(cfg *config.Config) *App {
 
 	gin.SetMode(gin.ReleaseMode)
 	r := gin.Default()
+	r.RemoteIPHeaders = []string{"X-Forwarded-For"}
+	if err := r.SetTrustedProxies(cfg.TrustedProxies); err != nil {
+		log.Fatalf("invalid TRUSTED_PROXIES: %v", err)
+	}
 	a := &App{
 		Config:      cfg,
 		DB:          db,
